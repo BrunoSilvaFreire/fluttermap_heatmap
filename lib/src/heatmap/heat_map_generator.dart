@@ -1,5 +1,7 @@
+// @doc-scout 2026-12-15 agent=opencode/deepseek-v4.1-flash session=opencode:ses_d98a755d5ffe6y5YeIhG1J5zKd
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -89,22 +91,45 @@ class HeatMap {
   Future<Uint8List> _colorize(ui.Image image) async {
     final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
     final byteCount = byteData?.lengthInBytes ?? 0;
+    final bytes = byteData!.buffer.asUint8List(
+      byteData.offsetInBytes,
+      byteData.lengthInBytes,
+    );
     var transparentByteCount = 0;
-    for (var i = 0, len = byteData!.lengthInBytes, j = 0; i < len; i += 4) {
-      final a = byteData.getUint8(i + 3);
-      j = a * 4;
-      if (j > 0) {
-        byteData.setUint8(i, _palette.getUint8(j));
-        byteData.setUint8(i + 1, _palette.getUint8(j + 1));
-        byteData.setUint8(i + 2, _palette.getUint8(j + 2));
-        final palA = _palette.getUint8(j + 3);
-        final outA = (a * palA) ~/ 255;
-        byteData.setUint8(i + 3, outA);
-        if (outA == 0) {
+    // One lookup per pixel instead of four getUint8/setUint8 calls. The old
+    // per-byte loop was a top Dart hotspot on the UI thread (HeatMap._colorize).
+    if (bytes.offsetInBytes % 4 == 0 && bytes.lengthInBytes % 4 == 0) {
+      final pixels = Uint32List.view(
+        bytes.buffer,
+        bytes.offsetInBytes,
+        bytes.lengthInBytes ~/ 4,
+      );
+      final table = _colorTable();
+      for (var i = 0; i < pixels.length; i++) {
+        final a = (pixels[i] >> 24) & 0xFF;
+        final out = a == 0 ? 0 : table[a];
+        pixels[i] = out;
+        if ((out >> 24) == 0) {
           transparentByteCount += 4;
         }
-      } else {
-        transparentByteCount += 4;
+      }
+    } else {
+      for (var i = 0, len = byteData.lengthInBytes, j = 0; i < len; i += 4) {
+        final a = byteData.getUint8(i + 3);
+        j = a * 4;
+        if (j > 0) {
+          byteData.setUint8(i, _palette.getUint8(j));
+          byteData.setUint8(i + 1, _palette.getUint8(j + 1));
+          byteData.setUint8(i + 2, _palette.getUint8(j + 2));
+          final palA = _palette.getUint8(j + 3);
+          final outA = (a * palA) ~/ 255;
+          byteData.setUint8(i + 3, outA);
+          if (outA == 0) {
+            transparentByteCount += 4;
+          }
+        } else {
+          transparentByteCount += 4;
+        }
       }
     }
 
@@ -115,11 +140,37 @@ class HeatMap {
       bitmap = kTransparentImage;
     } else {
       bitmap = Bitmap.fromHeadless(
-              image.width, image.height, byteData.buffer.asUint8List())
-          .buildHeaded();
+        image.width,
+        image.height,
+        bytes,
+      ).buildHeaded();
     }
 
     return bitmap;
+  }
+
+  Uint32List? _paletteTable;
+
+  Uint32List _colorTable() {
+    final cached = _paletteTable;
+    if (cached != null) {
+      return cached;
+    }
+    final palette = _palette.buffer.asUint8List(
+      _palette.offsetInBytes,
+      _palette.lengthInBytes,
+    );
+    final table = Uint32List(256);
+    for (var a = 1; a < 256; a++) {
+      final j = a * 4;
+      final r = palette[j];
+      final g = palette[j + 1];
+      final b = palette[j + 2];
+      final outA = (a * palette[j + 3]) ~/ 255;
+      // Host-endian RGBA bytes as one 32-bit word (little-endian on all Flutter targets).
+      table[a] = r | (g << 8) | (b << 16) | (outA << 24);
+    }
+    return _paletteTable = table;
   }
 
   Future<Uint8List> generate() async {
